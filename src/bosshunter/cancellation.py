@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
 from queue import Empty, Queue
 from threading import Event, Thread
 from typing import Callable, TypeVar
@@ -47,10 +48,14 @@ def run_cancellable(
         raise OperationCancelled("用户已请求停止")
 
     results: Queue[tuple[bool, object]] = Queue(maxsize=1)
+    # Capture the caller's context so the helper thread inherits state such as
+    # the browser ownership depth. Without this, a browser call delegated here
+    # looks like a second workbench task and gets rejected as busy.
+    context = copy_context()
 
     def worker() -> None:
         try:
-            results.put((True, operation()))
+            results.put((True, context.run(operation)))
         except Exception as exc:  # Preserve the original provider exception.
             results.put((False, exc))
 

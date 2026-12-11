@@ -1,6 +1,7 @@
 """One browser workflow across supported Web and CLI processes."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import os
 from pathlib import Path
@@ -10,7 +11,11 @@ import threading
 from bosshunter.browser.runtime import get_runtime_url
 
 _thread_lock = threading.RLock()
-_local = threading.local()
+# Re-entry is tracked per logical execution context, not per OS thread, so that
+# helper threads started by cancellation.run_cancellable() keep the browser
+# ownership their parent already holds instead of being treated as a second,
+# competing workbench task.
+_depth: ContextVar[int] = ContextVar("bosshunter_browser_depth", default=0)
 
 
 class BrowserBusyError(RuntimeError):
@@ -19,17 +24,19 @@ class BrowserBusyError(RuntimeError):
 
 @contextmanager
 def browser_execution():
-    if getattr(_local, "depth", 0):
-        _local.depth += 1
+    depth = _depth.get()
+    if depth:
+        token = _depth.set(depth + 1)
         try:
             yield
         finally:
-            _local.depth -= 1
+            _depth.reset(token)
         return
     if not _thread_lock.acquire(blocking=False):
         raise BrowserBusyError("浏览器正由其他后台任务使用，请先停止该任务")
     stream = None
     acquired = False
+    token = None
     try:
         key = hashlib.sha256(get_runtime_url().encode()).hexdigest()[:20]
         path = Path(tempfile.gettempdir()) / f"bosshunter-browser-{key}.lock"
@@ -52,10 +59,11 @@ def browser_execution():
             except OSError as exc:
                 raise BrowserBusyError("另一个 BossHunter 进程正在使用浏览器") from exc
         acquired = True
-        _local.depth = 1
+        token = _depth.set(1)
         yield
     finally:
-        _local.depth = 0
+        if token is not None:
+            _depth.reset(token)
         if stream is not None:
             if acquired:
                 if os.name == "nt":
