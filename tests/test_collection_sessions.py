@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from bosshunter.browser.ownership import BrowserBusyError, browser_execution
 from bosshunter.collection.orchestrator import normalize_collection_options
-from bosshunter.collection.session import CollectionSession, normalize_session_options
+from bosshunter.collection.session import CollectionSession, SessionSignal, normalize_session_options
 from bosshunter.collection_run_store import create_collection_run, get_collection_run, save_city_state, update_collection_run
 from bosshunter.collection_session_store import create_session, get_session, request_session_action, save_session
 from bosshunter.db import get_db, insert_job_if_new, get_active_platform_safety_lock, set_platform_safety_lock
@@ -42,6 +42,11 @@ class SessionTests(TestCase):
         self.sequence = []
         self.progress = []
         self.config = {"_workbench_collect_progress": self.progress.append}
+        lock_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(lock_dir.cleanup)
+        lock_patch = patch("bosshunter.browser.ownership.get_runtime_url", return_value=lock_dir.name)
+        lock_patch.start()
+        self.addCleanup(lock_patch.stop)
 
     def options(self, minutes=20, **settings):
         return {"platform_order": ["boss"], "auto_score": False, "platforms": {"boss": {
@@ -244,6 +249,100 @@ class SessionTests(TestCase):
         options["platforms"]["zhilian"] = {"cities": ["北京"], "keywords": ["A"]}
         with self.assertRaises(ValueError):
             normalize_collection_options({}, options)
+        zhilian = {"platform_order": ["zhilian"], "auto_score": False, "platforms": {"zhilian": {
+            "keywords": ["A"], "cities": ["北京"], "max_pages": 1}},
+            "continuous_collection": {"enabled": True, "end_at": (self.time.now() + timedelta(minutes=20)).isoformat()}}
+        self.assertEqual(normalize_collection_options({}, zhilian)["platform_order"], ["zhilian"])
+        job51 = {"platform_order": ["51job"], "auto_score": False, "platforms": {"51job": {
+            "keywords": ["A"], "cities": ["上海"], "max_pages": 1}},
+            "continuous_collection": {"enabled": True, "end_at": (self.time.now() + timedelta(minutes=20)).isoformat()}}
+        with self.assertRaises(ValueError):
+            normalize_collection_options({}, job51)
+
+    def zhilian_options(self, minutes=20, **settings):
+        return {"platform_order": ["zhilian"], "auto_score": False, "platforms": {"zhilian": {
+            "keywords": ["A"], "cities": ["成都"], "city_codes": {"成都": "801"}, "max_pages": 2}},
+            "continuous_collection": {"enabled": True, "end_at": (self.time.now() + timedelta(minutes=minutes)).isoformat(), **settings}}
+
+    def zhilian_runner(self, config, *, db_path, task_id, run_id):
+        fixture = self
+        class Runner:
+            def run(self, options):
+                fixture.calls.append({"at": fixture.time.now(), "run_id": run_id, "options": options})
+                reason, new_ids = fixture.sequence.pop(0) if fixture.sequence else ("search_exhausted", [])
+                status = "blocked" if reason in {"captcha", "login_required", "blocked", "rate_limit", "persistent_risk_lock"} else "failed" if reason == "collection_error" else "completed"
+                run_status = "completed_with_errors" if reason == "collection_error" else status
+                create_collection_run(db_path, run_id=run_id, options=options if "platforms" in options else fixture.zhilian_options(),
+                                      platform_states={}, enable_boss_resume=False,
+                                      session_id=config["_collection_session_id"], session_round=config["_collection_session_round"])
+                inserted = []
+                with closing(get_db(db_path)) as conn:
+                    for job_id in new_ids:
+                        if insert_job_if_new(conn, {"id": job_id, "title": "Test", "company": "Test"}):
+                            inserted.append(job_id)
+                    if reason == "captcha":
+                        set_platform_safety_lock(conn, "captcha", minutes=10)
+                zhilian = {"status": status, "reason_code": reason, "new": len(inserted), "city_results": {}}
+                update_collection_run(db_path, run_id, status=run_status, platform_states={"zhilian": zhilian}, collected_job_ids=inserted)
+                return {"platforms": {"zhilian": zhilian}, "collected_job_ids": inserted}
+        return Runner()
+
+    def zhilian_session(self, session_id=None):
+        return CollectionSession(self.config, db_path=self.path, session_id=session_id, clock=self.time.clock,
+                                 now=self.time.now, sleep=self.time.sleep, runner_factory=self.zhilian_runner)
+
+    def test_zhilian_session_rests_between_rounds_without_boss_resume(self):
+        self.sequence = [("search_exhausted", ["one"]), ("search_exhausted", ["one", "two"])]
+        result = self.zhilian_session().run(self.zhilian_options())
+        self.assertEqual(len(self.calls), 2)
+        self.assertGreaterEqual((self.calls[1]["at"] - self.calls[0]["at"]).total_seconds(), 900)
+        self.assertNotIn("resume_run_id", self.calls[0]["options"])
+        self.assertNotIn("resume_run_id", self.calls[1]["options"])
+        self.assertEqual(result["collected_job_ids"], ["one", "two"])
+        self.assertEqual(result["state"]["reason_code"], "session_deadline")
+
+    def test_zhilian_hard_risk_waits_for_user_without_retry(self):
+        self.sequence = [("blocked", [])]
+        result = self.zhilian_session().run(self.zhilian_options())
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(result["state"]["manual_pending_reason"], "blocked")
+
+    def test_session_signal_wait_does_not_sleep_negative(self):
+        sleeps = []
+        clock = type("Clock", (), {"value": 0.0})()
+        def now():
+            return clock.value
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock.value += 0.6
+        session = CollectionSession(self.config, db_path=self.path, clock=now, sleep=sleep)
+        session.stopped = lambda: False
+        SessionSignal(session).wait(0.5)
+        self.assertEqual(sleeps, [0.5])
+        self.assertTrue(all(item >= 0 for item in sleeps))
+
+    def test_zhilian_collection_error_continue_reruns(self):
+        continued = []
+        def progress(state):
+            session = state["progress"].get("session", {})
+            if session.get("phase") == "waiting_user" and session.get("manual_pending_reason") == "collection_error" and not continued:
+                continued.append(True)
+                request_session_action(self.path, session["id"], "continue")
+        self.config["_workbench_collect_progress"] = progress
+        self.sequence = [("collection_error", []), ("search_exhausted", ["kept"])]
+        result = self.zhilian_session().run(self.zhilian_options(minutes=2))
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(result["collected_job_ids"], ["kept"])
+
+    def test_zhilian_rate_limit_recovers_once_without_boss_resume(self):
+        self.sequence = [("rate_limit", []), ("rate_limit", [])]
+        session = self.zhilian_session()
+        session.risk_lock = lambda: None
+        result = session.run(self.zhilian_options())
+        self.assertEqual(len(self.calls), 2)
+        self.assertTrue(all("resume_run_id" not in call["options"] for call in self.calls))
+        self.assertEqual(result["state"]["rate_limit_retries"], 1)
+        self.assertEqual(result["state"]["manual_pending_reason"], "rate_limit")
 
     def test_both_deadline_and_duration_rejected(self):
         with self.assertRaises(ValueError):

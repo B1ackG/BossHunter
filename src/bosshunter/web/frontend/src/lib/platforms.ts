@@ -11,3 +11,5 @@ export const PLATFORM_SHORT_LABELS: Record<string, string> = {
   '51job': '51job',
   liepin: '猎聘',
 }
+
+export const CONTINUOUS_COLLECTION_PLATFORMS = ['boss', 'zhilian'] as const

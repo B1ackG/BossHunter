@@ -15,6 +15,9 @@ from bosshunter.collection.platforms.zhilian import (
     _analyze_api_response,
 
     _ApiRateLimiter,
+    _has_keyword_route,
+    _keyword_terms,
+    _page_url,
     _reason_code_for,
     _source_job_id,
     get_zhilian_city_code,
@@ -228,7 +231,7 @@ class ZhilianFixtureTests(TestCase):
                 {"source_job_id": "zl-1", "title": "岗位一", "company": "公司一", "city": "北京", "salary": "15-25K"},
                 {"source_job_id": "zl-2", "title": "岗位二", "company": "公司二", "city": "北京", "salary": "15-25K"},
             ]}),
-            "detail": json.dumps({"source_job_id": "zl-1", "title": "岗位一", "company": "公司一", "city": "北京", "jd": "JD"}),
+            "detail": json.dumps({"source_job_id": "zl-1", "title": "岗位一", "company": "公司一", "city": "北京", "jd": "负责 AI 相关研发工作。"}),
         }
         opened: list[str] = []
 
@@ -265,7 +268,7 @@ class ZhilianFixtureTests(TestCase):
             "list": json.dumps({"items": [
                 {"source_job_id": "zl-1", "title": "岗位一", "company": "公司一", "city": "北京", "salary": "15-25K", "url": "/job/1.html"},
             ]}),
-            "detail": json.dumps({"source_job_id": "zl-1", "title": "岗位一", "company": "公司一", "city": "北京", "jd": "JD"}),
+            "detail": json.dumps({"source_job_id": "zl-1", "title": "岗位一", "company": "公司一", "city": "北京", "jd": "负责人力资源招聘与员工关系。"}),
         }
         actions: list[tuple[str, str]] = []
 
@@ -414,6 +417,42 @@ class ZhilianEnhancedTests(TestCase):
             )
         self.assertEqual(result.status, "completed")
         self.assertEqual(result.reason_code, "outside_window")
+
+    def test_continuous_session_ignores_send_window_and_day_off(self):
+        collector = ZhilianCollector(
+            config={"_collection_session_id": "night"},
+            browser=ZhilianBrowser(new_tab=lambda *a, **k: None, navigate_action=None),
+        )
+        with (
+            patch("bosshunter.collection.platforms.zhilian.SendWindowChecker.is_active", return_value=False),
+            patch("bosshunter.collection.platforms.zhilian.should_take_day_off", return_value=True),
+        ):
+            result = collector.collect(
+                PlatformCollectionRequest("zhilian", ["AI"], ["北京"], {"北京": "530"}, max_pages=1),
+                self._hooks(),
+            )
+        self.assertEqual(result.reason_code, "browser_disconnected")
+        self.assertNotEqual(result.reason_code, "outside_window")
+        self.assertNotEqual(result.reason_code, "day_off")
+
+    def test_continuous_session_does_not_skip_collected_combos(self):
+        collector = ZhilianCollector(
+            config={"_collection_session_id": "night"},
+            safety_conn=object(),
+            browser=ZhilianBrowser(new_tab=lambda *a, **k: None, navigate_action=None),
+        )
+        with (
+            patch("bosshunter.collection.platforms.zhilian.prune_collected_combos"),
+            patch("bosshunter.collection.platforms.zhilian.prune_page_progress"),
+            patch("bosshunter.collection.platforms.zhilian.get_page_progress", return_value=0),
+            patch("bosshunter.collection.platforms.zhilian.get_collected_combos", return_value={("北京", "AI")}) as get_combos,
+        ):
+            result = collector.collect(
+                PlatformCollectionRequest("zhilian", ["AI"], ["北京"], {"北京": "530"}, max_pages=1),
+                self._hooks(),
+            )
+        get_combos.assert_not_called()
+        self.assertEqual(result.reason_code, "browser_disconnected")
 
     def test_day_off_skips_collection(self):
         collector = ZhilianCollector()
@@ -938,8 +977,13 @@ class ZhilianReasonCodeTests(TestCase):
         self.assertEqual(_reason_code_for({"signal": "parse_error"}), "selector_changed")
 
     def test_other_signals_map_to_rate_limit(self):
-        for signal in ("http_error", "non_json", "hard_risk", "api_limited", "empty_items", "ok"):
+        for signal in ("api_limited", "empty_items", "ok"):
             self.assertEqual(_reason_code_for({"signal": signal}), "rate_limit")
+
+    def test_hard_risk_maps_to_blocked(self):
+        self.assertEqual(_reason_code_for({"signal": "hard_risk"}), "blocked")
+        self.assertEqual(_reason_code_for({"signal": "http_error", "level": 3}), "blocked")
+        self.assertEqual(_reason_code_for({"signal": "non_json", "level": 3}), "blocked")
 
 
 class ZhilianItemToCandidateTests(TestCase):
@@ -1123,7 +1167,7 @@ class ZhilianCollectApiTests(TestCase):
         request = PlatformCollectionRequest("zhilian", ["AI"], ["北京"], {"北京": "530"}, max_pages=1)
         with self.assertRaises(CollectionBlockedError) as ctx:
             collector._collect_api(request, self._hooks([]), set())
-        self.assertEqual(ctx.exception.code, "rate_limit")
+        self.assertEqual(ctx.exception.code, "blocked")
 
     def test_api_skips_collected_combos(self):
         api_response = json.dumps({
@@ -1149,7 +1193,8 @@ class ZhilianCollectApiTests(TestCase):
         self.assertEqual(result.status, "completed")
         self.assertEqual(len(collected), 0)
 
-    def test_api_empty_page_ends_keyword(self):
+    def test_api_empty_first_page_falls_back_to_dom(self):
+        """首页返回 0 条不能当成"整词采完"：未登录的 fe-api 就是这种响应。"""
         api_response = json.dumps({
             "http_status": 200,
             "content_type": "application/json",
@@ -1167,6 +1212,197 @@ class ZhilianCollectApiTests(TestCase):
         collector = ZhilianCollector(browser=browser, sleep=lambda _s: None)
         request = PlatformCollectionRequest("zhilian", ["AI"], ["北京"], {"北京": "530"}, max_pages=3)
         result = collector._collect_api(request, self._hooks(collected), set())
+        # None 表示 API 模式放弃，由调用方降级到 DOM 复核
+        self.assertIsNone(result)
+        self.assertEqual(len(collected), 0)
+
+    def test_api_empty_later_page_ends_keyword(self):
+        """后续页返回 0 条属于正常末页，仍应正常结束该词。"""
+        first = json.dumps({
+            "http_status": 200, "content_type": "application/json",
+            "body": _api_body(results=[{"number": "zl-1", "jobName": "AI 工程师",
+                                        "companyName": "某公司", "salary": "20-30K",
+                                        "cityName": "北京", "jobSummary": "AI 相关工作"}], num_total=21),
+        })
+        empty = json.dumps({
+            "http_status": 200, "content_type": "application/json",
+            "body": _api_body(results=[], num_total=21),
+        })
+        calls = {"n": 0}
+
+        def evaluate(*_a, **_kw):
+            calls["n"] += 1
+            return first if calls["n"] == 1 else empty
+
+        browser = ZhilianBrowser(
+            get_page_targets=lambda: [],
+            new_tab=lambda *a, **kw: "host-1",
+            close_tab=lambda t: True,
+            evaluate=evaluate,
+            scroll=lambda *a, **kw: True,
+            wait_for_load=lambda *a, **kw: True,
+        )
+        collected = []
+        collector = ZhilianCollector(browser=browser, sleep=lambda _s: None)
+        request = PlatformCollectionRequest("zhilian", ["AI"], ["北京"], {"北京": "530"}, max_pages=3)
+        with patch("bosshunter.collection.platforms.zhilian._ApiRateLimiter.wait_before_request",
+                   return_value=True):
+            result = collector._collect_api(request, self._hooks(collected), set())
         self.assertIsNotNone(result)
         self.assertEqual(result.status, "completed")
-        self.assertEqual(len(collected), 0)
+
+
+class ZhilianScopeGuardTests(TestCase):
+    """列表候选必须落在本次请求的城市与关键词范围内（防推荐流污染）。"""
+
+    def _collect(self, keyword, city, items, detail):
+        responses = {"list": json.dumps({"items": items}), "detail": json.dumps(detail)}
+        browser = ZhilianBrowser(
+            new_tab=lambda _url, **_kwargs: "tab-1",
+            close_tab=lambda _target: True,
+            evaluate=lambda _target, script: responses[
+                "detail" if "describtion__detail-content" in script else "list"
+            ],
+            scroll=lambda *_args, **_kwargs: True,
+            wait_for_load=lambda *_args, **_kwargs: True,
+        )
+        collected, filtered = [], []
+
+        def on_event(**kwargs):
+            candidate = kwargs.get("filtered_candidate")
+            if candidate is not None:
+                filtered.append((kwargs.get("message") or "", candidate))
+
+        hooks = CollectorHooks(
+            stop_event=Event(),
+            on_list_candidate=lambda candidate: True,
+            on_candidate=lambda candidate: collected.append(candidate) or True,
+            on_parse_failed=lambda reason: self.fail(reason),
+            on_event=on_event,
+        )
+        # 时间窗口与随机日休会让用例变得不确定，统一打桩
+        with (
+            patch("bosshunter.collection.platforms.zhilian.SendWindowChecker.is_active", return_value=True),
+            patch("bosshunter.collection.platforms.zhilian.should_take_day_off", return_value=False),
+        ):
+            result = ZhilianCollector(browser=browser, sleep=lambda _seconds: None).collect(
+                PlatformCollectionRequest("zhilian", [keyword], [city], {city: "801"}, max_pages=1),
+                hooks,
+            )
+        return result, collected, filtered
+
+    def test_city_mismatch_is_filtered(self):
+        result, collected, filtered = self._collect(
+            "QT", "成都",
+            [{"source_job_id": "zl-1", "title": "物业HRBP", "company": "某公司", "city": "天津·津南区", "salary": "15-25K"}],
+            {"source_job_id": "zl-1", "title": "物业HRBP", "company": "某公司", "city": "天津·津南区",
+             "jd": "负责物业项目的人力资源支持工作。", "url": "https://www.zhaopin.com/jobdetail/zl-1.htm"},
+        )
+        self.assertEqual(collected, [])
+        self.assertEqual(result.reason_code, "search_exhausted")
+        self.assertTrue(any("城市不符" in message for message, _ in filtered), filtered)
+
+    def test_keyword_mismatch_is_filtered(self):
+        result, collected, filtered = self._collect(
+            "QT", "成都",
+            [{"source_job_id": "zl-1", "title": "临床监查员CRA", "company": "某公司", "city": "成都", "salary": "15-25K"}],
+            {"source_job_id": "zl-1", "title": "临床监查员CRA", "company": "某公司", "city": "成都",
+             "jd": "负责临床试验项目监查、中心管理与数据核查。", "url": "https://www.zhaopin.com/jobdetail/zl-1.htm"},
+        )
+        self.assertEqual(collected, [])
+        self.assertEqual(result.reason_code, "search_exhausted")
+        self.assertTrue(any("无关" in message for message, _ in filtered), filtered)
+
+    def test_keyword_survives_spacing_differences(self):
+        result, collected, _filtered = self._collect(
+            "AI运营", "北京",
+            [{"source_job_id": "zl-1", "title": "AI 产品运营", "company": "某公司", "city": "北京", "salary": "15-25K"}],
+            {"source_job_id": "zl-1", "title": "AI 产品运营", "company": "某公司", "city": "北京",
+             "jd": "负责 AI 产品运营、用户增长与数据复盘。", "url": "https://www.zhaopin.com/jobdetail/zl-1.htm"},
+        )
+        self.assertEqual(len(collected), 1)
+        self.assertEqual(result.reason_code, "search_exhausted")
+
+    def test_keyword_terms_split_ascii_and_cjk(self):
+        self.assertEqual(_keyword_terms("QT"), ("qt",))
+        self.assertEqual(_keyword_terms("AI运营"), ("ai", "运营"))
+        self.assertEqual(_keyword_terms(""), ())
+
+
+class ZhilianPaginationTests(TestCase):
+    """翻页必须以带关键词的 URL 为基准，且翻页后要确认上下文没丢。"""
+
+    def test_page_url_keeps_keyword_route(self):
+        base = "https://www.zhaopin.com/sou/kw0123456789abc/jl801"
+        self.assertEqual(
+            _page_url(base, 3),
+            "https://www.zhaopin.com/sou/kw0123456789abc/jl801/p3",
+        )
+        # 已在第 N 页的 URL 要替换而不是叠加
+        self.assertEqual(
+            _page_url("https://www.zhaopin.com/sou/kw0123456789abc/jl801/p2", 5),
+            "https://www.zhaopin.com/sou/kw0123456789abc/jl801/p5",
+        )
+        self.assertEqual(_page_url("", 2), "")
+
+    def test_has_keyword_route(self):
+        self.assertTrue(_has_keyword_route("https://www.zhaopin.com/sou/kw0abc/jl801/p2", "QT"))
+        self.assertTrue(_has_keyword_route("https://www.zhaopin.com/sou/jl801?kw=QT", "QT"))
+        self.assertFalse(_has_keyword_route("https://www.zhaopin.com/sou/jl801/p2", "QT"))
+        self.assertFalse(_has_keyword_route("", "QT"))
+
+    def _state(self, signature, url="https://www.zhaopin.com/sou/kw0abc/jl801", input_value="QT"):
+        return json.dumps({"url": url, "input": input_value, "signature": signature, "item_count": 20})
+
+    def _collector(self, evaluate):
+        browser = ZhilianBrowser(
+            new_tab=lambda *a, **kw: "tab-1",
+            close_tab=lambda *t: True,
+            evaluate=evaluate,
+            scroll=lambda *a, **kw: True,
+            wait_for_load=lambda *a, **kw: True,
+        )
+        return ZhilianCollector(browser=browser, sleep=lambda _s: None)
+
+    def test_click_next_page_succeeds(self):
+        calls = {"n": 0}
+
+        def evaluate(_target, script):
+            if "soupager__btn--next" in script:
+                return json.dumps({"ok": True})
+            # 翻页后签名变化、URL 仍带关键词
+            calls["n"] += 1
+            return self._state("item-b" if calls["n"] > 1 else "item-a")
+
+        collector = self._collector(evaluate)
+        status = collector._goto_next_page(
+            "tab-1", "QT", "https://www.zhaopin.com/sou/kw0abc/jl801", 2, "item-a"
+        )
+        self.assertEqual(status, "ok")
+
+    def test_context_lost_is_reported(self):
+        """点了下一页但列表没换、关键词也丢了 → 必须报错而不是当成功。"""
+
+        def evaluate(_target, script):
+            if "soupager__btn--next" in script:
+                return json.dumps({"ok": True})
+            # 始终是同一页，且 URL 回落到不带关键词的城市页
+            return self._state("item-a", url="https://www.zhaopin.com/sou/jl801")
+
+        collector = self._collector(evaluate)
+        with patch("bosshunter.collection.platforms.zhilian.time.monotonic",
+                   side_effect=[0.0, 0.0, 0.0, 99.0, 99.0]):
+            status = collector._goto_next_page(
+                "tab-1", "QT", "", 2, "item-a"
+            )
+        self.assertEqual(status, "next_button_missing")
+
+    def test_detail_script_classifies_summary_tokens(self):
+        """详情摘要必须能区分城市/经验/学历，而不是只取第一个标签。"""
+        self.assertIn("experienceText", JS_EXTRACT_DETAIL)
+        self.assertIn("educationText", JS_EXTRACT_DETAIL)
+        self.assertIn("job-detail-summary__tag", JS_EXTRACT_DETAIL)
+
+    def test_list_script_extracts_experience_and_education(self):
+        self.assertIn("jobinfo__other-info-item", JS_EXTRACT_LIST)
+        self.assertIn("education", JS_EXTRACT_LIST)

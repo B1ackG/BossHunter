@@ -1,4 +1,8 @@
-"""Opt-in, bounded BOSS collection sessions using the original guarded collector."""
+"""Opt-in, bounded collection sessions using the original guarded collector.
+
+First-party continuous collection supports a single-platform queue of BOSS or
+Zhilian. Mixed queues, full workflow, 51job and Liepin stay rejected.
+"""
 
 from __future__ import annotations
 
@@ -22,6 +26,12 @@ SESSION_DEFAULTS = {
 }
 QUOTA_REASONS = {"daily_search_page_limit", "daily_detail_page_limit", "daily_platform_page_limit"}
 ROUND_REASONS = {"search_exhausted", "no_new_jobs", "search_page_not_advanced", "repeated_search_page", "low_yield", "no_jobs_for_search"}
+CONTINUOUS_COLLECTION_PLATFORMS = frozenset({"boss", "zhilian"})
+COMPLETED_ROUND_STATUSES = {"completed", "completed_with_shortage"}
+
+
+def supports_continuous_collection(order) -> bool:
+    return isinstance(order, list) and len(order) == 1 and order[0] in CONTINUOUS_COLLECTION_PLATFORMS
 
 
 def normalize_session_options(value) -> dict:
@@ -64,12 +74,14 @@ class SessionSignal:
         return "user_stopped" if self.session.state.get("stop_requested") else "session_deadline"
 
     def wait(self, seconds):
-        end = self.session.clock() + seconds
-        while self.session.clock() < end:
+        end = self.session.clock() + max(0.0, float(seconds or 0))
+        while True:
             if self.is_set():
                 return True
-            self.session.sleep(min(1.0, end - self.session.clock()))
-        return self.is_set()
+            remaining = end - self.session.clock()
+            if remaining <= 0:
+                return self.is_set()
+            self.session.sleep(min(1.0, remaining))
 
 
 class CollectionSession:
@@ -135,9 +147,10 @@ class CollectionSession:
         try:
             limits = self.config.get("collection", {})
             safety = self.config.get("safety", {})
-            return (count_platform_access_today(conn, platform="boss") < int(safety.get("daily_platform_page_limit", 1100))
-                    and count_platform_access_today(conn, platform="boss", stage="collection", action="search_page") < int(limits.get("daily_search_page_limit", 60))
-                    and count_platform_access_today(conn, platform="boss", stage="collection", action="detail_page") < int(limits.get("daily_detail_page_limit", 900)))
+            platform = getattr(self, "platform", None) or "boss"
+            return (count_platform_access_today(conn, platform=platform) < int(safety.get("daily_platform_page_limit", 1100))
+                    and count_platform_access_today(conn, platform=platform, stage="collection", action="search_page") < int(limits.get("daily_search_page_limit", 60))
+                    and count_platform_access_today(conn, platform=platform, stage="collection", action="detail_page") < int(limits.get("daily_detail_page_limit", 900)))
         finally:
             conn.close()
 
@@ -198,8 +211,8 @@ class CollectionSession:
             else:
                 options = normalize_collection_options(self.config, raw_options)
                 settings = options.get("continuous_collection", {})
-                if not settings.get("enabled") or options["platform_order"] != ["boss"]:
-                    raise ValueError("请明确开启 BOSS 持续采集")
+                if not settings.get("enabled") or not supports_continuous_collection(options["platform_order"]):
+                    raise ValueError("请明确开启 BOSS 或智联持续采集")
                 deadline = datetime.fromisoformat(settings["end_at"]) if settings.get("end_at") else self.now() + timedelta(hours=settings["max_duration_hours"])
                 if not self.now() < deadline <= self.now() + timedelta(hours=24):
                     raise ValueError("持续采集结束时间必须在未来 24 小时内")
@@ -208,6 +221,7 @@ class CollectionSession:
                               "rate_limit_retries": 0, "keyword_start": {}, "continue_version": 0}
                 create_session(self.db_path, self.id, options, self.state)
             self.settings = options["continuous_collection"]
+            self.platform = options["platform_order"][0]
             self.deadline = datetime.fromisoformat(self.state["deadline_at"])
             self.monotonic_deadline = self.clock() + max(0, (self.deadline - self.now()).total_seconds())
             self.phase_clock = self.clock()
@@ -243,26 +257,28 @@ class CollectionSession:
                     child_options = deepcopy(options)
                     child_options.pop("continuous_collection", None)
                     child_options["auto_score"] = False
-                    child_options["platforms"]["boss"]["keyword_start"] = deepcopy(self.state["keyword_start"])
-                    resumable = bool(previous and can_resume_boss_run({**previous, "session_id": None}))
-                    if previous and previous["status"] in {"completed", "completed_with_shortage", "completed_with_errors"} and not resumable:
+                    if self.platform == "boss":
+                        child_options["platforms"]["boss"]["keyword_start"] = deepcopy(self.state["keyword_start"])
+                    resumable = bool(self.platform == "boss" and previous and can_resume_boss_run({**previous, "session_id": None}))
+                    if previous and previous["status"] in COMPLETED_ROUND_STATUSES and not resumable:
                         result = {"platforms": previous["platform_states"], "collected_job_ids": previous["collected_job_ids"]}
                     else:
-                        if previous:
+                        if previous and resumable:
                             child_options = {"resume_run_id": run_id}
                         child_config = {**self.config, "_workbench_stop_event": SessionSignal(self),
                                         "_workbench_collect_progress": self.emit, "_collection_session_id": self.id,
                                         "_collection_session_round": self.state["round"]}
                         factory = self.runner_factory or CollectionOrchestrator
                         result = factory(child_config, db_path=self.db_path, task_id=self.task_id, run_id=run_id).run(child_options)
-                    boss = result.get("platforms", {}).get("boss", {})
-                    reason = boss.get("reason_code", "collection_error")
+                    platform_state = result.get("platforms", {}).get(self.platform, {})
+                    reason = platform_state.get("reason_code", "collection_error")
                     if self.stopped():
                         break
-                    if reason in ROUND_REASONS and boss.get("status") in {"completed", "completed_with_shortage"}:
-                        for city, state in boss.get("city_results", {}).items():
-                            if "next_keyword_index" in state:
-                                self.state["keyword_start"][city] = state["next_keyword_index"]
+                    if reason in ROUND_REASONS and platform_state.get("status") in {"completed", "completed_with_shortage"}:
+                        if self.platform == "boss":
+                            for city, state in platform_state.get("city_results", {}).items():
+                                if "next_keyword_index" in state:
+                                    self.state["keyword_start"][city] = state["next_keyword_index"]
                         self.state["run_id"] = None
                         self.state["zero_rounds"] = 0 if result.get("collected_job_ids") else self.state["zero_rounds"] + 1
                         zero = self.state["zero_rounds"]

@@ -29,6 +29,54 @@ it('submits the city policy and only enables an eight hour session when explicit
   expect(close).toHaveBeenCalled()
 })
 
+it('enables continuous collection for a zhilian-only queue', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    const data = url === '/api/config' ? {
+      collection: { default_order: ['zhilian'] },
+      platforms: {
+        boss: { enabled: false, search: { keywords: ['AI'], cities: ['北京'] } },
+        zhilian: { enabled: true, search: { keywords: ['QT'], cities: ['成都'], city_codes: { 成都: '801' }, max_pages: 3 } },
+      },
+    } : url.includes('/api/cities?platform=zhilian') ? { ok: true, cities: [{ name: '成都', code: '801' }] }
+      : url.startsWith('/api/collection/runs') ? [] : { ok: true, cities: [] }
+    return new Response(JSON.stringify(data), { status: 200 })
+  }))
+  const start = vi.fn(async (_options: Record<string, unknown>) => ({ ok: true }))
+  render(<CollectJobsDialog open activeTask={null} onClose={vi.fn()} onStart={start} />)
+  await screen.findByDisplayValue('QT')
+  const toggle = screen.getByRole('switch', { name: '持续采集' })
+  expect((toggle as HTMLButtonElement).disabled).toBe(false)
+  fireEvent.click(toggle)
+  fireEvent.click(screen.getByRole('button', { name: '重新采集' }))
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(1))
+  const payload = start.mock.calls[0][0] as { platform_order: string[]; platforms: Record<string, unknown>; continuous_collection: unknown }
+  expect(payload).toMatchObject({
+    platform_order: ['zhilian'],
+    continuous_collection: { enabled: true, max_duration_hours: 8 },
+  })
+  expect(payload.platforms.boss).toBeUndefined()
+})
+
+it('keeps continuous collection disabled when boss and zhilian are both selected', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    const data = url === '/api/config' ? {
+      collection: { default_order: ['zhilian', 'boss'] },
+      search: { keywords: ['AI'], cities: ['北京'] },
+      platforms: {
+        boss: { enabled: true, search: { keywords: ['AI'], cities: ['北京'] } },
+        zhilian: { enabled: true, search: { keywords: ['QT'], cities: ['成都'], city_codes: { 成都: '801' } } },
+      },
+    } : url.startsWith('/api/collection/runs') ? [] : { ok: true, cities: [] }
+    return new Response(JSON.stringify(data), { status: 200 })
+  }))
+  render(<CollectJobsDialog open activeTask={null} onClose={vi.fn()} onStart={vi.fn(async () => ({ ok: true }))} />)
+  await screen.findByDisplayValue('QT')
+  expect((screen.getByRole('switch', { name: '持续采集' }) as HTMLButtonElement).disabled).toBe(true)
+  expect(screen.getByText(/只勾选 BOSS 或只勾选智联后可开启/)).toBeTruthy()
+})
+
 it('full workflow hides continuous collection and submits the existing scoring behavior', async () => {
   const start = vi.fn(async (_options: Record<string, unknown>) => ({ ok: true }))
   render(<CollectJobsDialog open mode="full" activeTask={null} onClose={vi.fn()} onStart={start} />)

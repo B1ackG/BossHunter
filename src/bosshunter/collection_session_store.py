@@ -34,8 +34,17 @@ def get_session(db_path: Path, session_id: str) -> dict | None:
         for child in children:
             for city, state in json.loads(child["boss_checkpoint_json"]).get("cities", {}).items():
                 result["city_totals"][city] = result["city_totals"].get(city, 0) + int(state.get("new_total", 0))
-        result["counts"] = {name: sum(int(json.loads(child["platform_states_json"]).get("boss", {}).get(name) or 0) for child in children)
-                            for name in ("seen", "duplicate", "filtered", "parse_failed", "save_failed")}
+        result["counts"] = {}
+        for name in ("seen", "duplicate", "filtered", "parse_failed", "save_failed"):
+            total = 0
+            for child in children:
+                states = json.loads(child["platform_states_json"] or "{}")
+                if not isinstance(states, dict):
+                    continue
+                for state in states.values():
+                    if isinstance(state, dict):
+                        total += int(state.get(name) or 0)
+            result["counts"][name] = total
         return result
     finally:
         conn.close()

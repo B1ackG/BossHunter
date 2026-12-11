@@ -168,10 +168,10 @@ def validate_collection_options(options: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("auto_score 必须是布尔值")
     normalized: dict[str, Any] = {"platform_order": order, "auto_score": bool(options.get("auto_score")), "platforms": {}}
     if "continuous_collection" in options:
-        from bosshunter.collection.session import normalize_session_options
+        from bosshunter.collection.session import normalize_session_options, supports_continuous_collection
         normalized["continuous_collection"] = normalize_session_options(options["continuous_collection"])
-        if normalized["continuous_collection"]["enabled"] and order != ["boss"]:
-            raise ValueError("持续采集只支持单独 BOSS 采集")
+        if normalized["continuous_collection"]["enabled"] and not supports_continuous_collection(order):
+            raise ValueError("持续采集只支持单独 BOSS 或智联采集")
     if options.get("resume_run_id"):
         if not isinstance(options["resume_run_id"], str) or order != ["boss"]:
             raise ValueError("继续采集必须选择原来的 BOSS 任务")

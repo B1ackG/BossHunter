@@ -5,7 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import type { WorkbenchTask } from '@/hooks/useDashboard'
-import { PLATFORM_LABELS, PLATFORM_SHORT_LABELS } from '@/lib/platforms'
+import { CONTINUOUS_COLLECTION_PLATFORMS, PLATFORM_LABELS, PLATFORM_SHORT_LABELS } from '@/lib/platforms'
 
 type PlatformId = 'boss' | 'zhilian' | '51job' | 'liepin'
 
@@ -201,6 +201,11 @@ export function CollectJobsDialog({ open, mode = 'collect', activeTask, onClose,
     () => order.filter(platform => drafts[platform].enabled),
     [drafts, order],
   )
+  const canContinuous = mode === 'collect' && enabledOrder.length === 1 && (CONTINUOUS_COLLECTION_PLATFORMS as readonly string[]).includes(enabledOrder[0])
+
+  useEffect(() => {
+    if (!canContinuous && continuous) setContinuous(false)
+  }, [canContinuous, continuous])
 
   if (!open) return null
 
@@ -261,8 +266,8 @@ export function CollectJobsDialog({ open, mode = 'collect', activeTask, onClose,
         ...(platform === 'boss' ? { city_yield_policy: cityPolicy } : {}),
       }
     }
-    if (continuous && (mode !== 'collect' || enabledOrder.join(',') !== 'boss')) {
-      setError('持续采集只支持单独 BOSS 采集。')
+    if (continuous && !canContinuous) {
+      setError('持续采集只支持单独 BOSS 或智联采集。')
       return
     }
     void submit({ platform_order: enabledOrder, auto_score: mode === 'full' ? true : autoScore, platforms,
@@ -384,7 +389,8 @@ export function CollectJobsDialog({ open, mode = 'collect', activeTask, onClose,
           </div>
         </section>}
         {mode === 'collect' && <section className="mt-4 border-t border-card-border pt-4">
-          <label className="flex items-center justify-between gap-3 text-sm font-bold">持续采集<Switch aria-label="持续采集" checked={continuous} onChange={setContinuous} disabled={enabledOrder.join(',') !== 'boss'} /></label>
+          <label className="flex items-center justify-between gap-3 text-sm font-bold">持续采集<Switch aria-label="持续采集" checked={continuous} onChange={setContinuous} disabled={!canContinuous} /></label>
+          <p className="mt-1 text-xs text-muted">{canContinuous ? (enabledOrder[0] === 'zhilian' ? '智联按轮休息后重新搜索新岗位；验证码和硬风控会停下来等人，不会通宵硬闯。' : '按轮休息后继续搜索；验证码和明确拦截会停下来等人。') : '只勾选 BOSS 或只勾选智联后可开启；混合队列、前程无忧和猎聘不支持。'}</p>
           {continuous && <label className="mt-3 block text-xs text-muted">会话最长时长（小时）<Input type="number" min={1} max={24} value={durationHours} onChange={e => setDurationHours(Number(e.target.value))} /></label>}
         </section>}
         <label className="mt-4 flex items-center justify-between border-t border-card-border py-4"><span className="text-sm font-black">{mode === 'full' ? '全流程自动评分' : continuous ? '会话结束后评分' : '采集后自动评分'}</span><Switch checked={mode === 'full' || autoScore} onChange={mode === 'full' ? () => undefined : setAutoScore} disabled={mode === 'full'} /></label>

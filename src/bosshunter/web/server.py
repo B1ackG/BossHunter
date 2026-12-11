@@ -3570,11 +3570,12 @@ def run_server(host: str = "127.0.0.1", port: int = 8686, open_browser: bool = T
 			"前端资源未构建：请在 src/bosshunter/web/frontend 下执行 "
 			"`npm ci && npm run build`（或安装官方发布的 wheel）后重试。"
 		)
+	from bosshunter.collection.session import supports_continuous_collection
 	from bosshunter.collection_session_store import list_sessions
 	for session in list_sessions(DATA_DIR / "bosshunter.db", active_only=True):
 		if task_runner.status()["active"]:
 			break
-		if session["options"].get("continuous_collection", {}).get("enabled") and session["options"].get("platform_order") == ["boss"]:
+		if session["options"].get("continuous_collection", {}).get("enabled") and supports_continuous_collection(session["options"].get("platform_order")):
 			task_runner.start("collect", {**load_config(CONFIG_PATH), "_collection_options": session["options"], "_continuous_session_id": session["id"]})
 
 	if open_browser:

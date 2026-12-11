@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, quote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse, urlunparse
 
 from bosshunter.ai.prefilter import salary_filter_result
 from bosshunter.browser import (
@@ -212,6 +212,34 @@ JS_NAVIGATE_PAGE = """
 })()
 """
 
+# 点击平台自身的"下一页"控件：走 SPA 内部路由，关键词与城市上下文不会丢。
+JS_CLICK_NEXT_PAGE = """
+(() => {
+  const isDisabled = (node) => Boolean(node.disabled)
+    || node.getAttribute('aria-disabled') === 'true'
+    || /disabled/i.test(String(node.className || ''));
+  const byClass = Array.from(document.querySelectorAll(
+    '.soupager__btn--next, .soupager__next, .soupager__btn-next, .pagination__next, '
+    + 'a[aria-label="下一页"], button[aria-label="下一页"]'
+  )).find((node) => !isDisabled(node));
+  const byText = Array.from(document.querySelectorAll('button, a, li, span'))
+    .filter((node) => /^下一页/.test((node.textContent || '').trim()))
+    .find((node) => !isDisabled(node));
+  const target = byClass || byText;
+  if (!target) return JSON.stringify({ok: false, reason: 'next_button_missing'});
+  target.click();
+  return JSON.stringify({ok: true, text: (target.textContent || '').trim().slice(0, 20)});
+})()
+"""
+
+# 显式导航到给定 URL（翻页兜底：带上关键词路由后再拼 /pN）。
+JS_NAVIGATE_TO = """
+(() => {
+  window.location.href = __URL__;
+  return JSON.stringify({ok: true, url: __URL__});
+})()
+"""
+
 JS_EXTRACT_LIST = """
 (() => {
   const text = document.body ? document.body.innerText : '';
@@ -226,8 +254,13 @@ JS_EXTRACT_LIST = """
     const salary = first(['p.jobinfo__salary', '.job-card__salary', '.job-salary', '.salary']);
     const company = first(['.companyinfo__name', '.job-card__company-name', '.company-name', '.company']);
     const info = Array.from(item.querySelectorAll('.jobinfo__other-info-item')).map((node) => node.textContent.trim()).filter(Boolean);
+    const isExperience = (token) => /(\\d+\\s*[-~至]\\s*\\d+\\s*年|\\d+\\s*年以[上下内]|\\d+\\s*年以上|经验不限|无经验|应届|在校)/.test(token);
+    const isEducation = (token) => /^(初中及以下|初中|中专|中技|高中|大专|本科|硕士|博士|MBA|EMBA|博士后)$/i.test(token);
     const cityNode = first(['.jobinfo__city', '.job-card__location', '.job-city', '.city']);
-    const city = info.find(value => expectedCity && value.includes(expectedCity)) || (cityNode ? cityNode.textContent.trim() : '') || info[0] || expectedCity;
+    const cityInfo = info.filter((value) => !isExperience(value) && !isEducation(value));
+    const city = cityInfo.find(value => expectedCity && value.includes(expectedCity)) || (cityNode ? cityNode.textContent.trim() : '') || cityInfo[0] || expectedCity;
+    const experience = info.find(isExperience) || '';
+    const education = info.find(isEducation) || '';
     const detailLink = item.querySelector('a[href*="/jobdetail/"], a[href*="/job/"], a[href*="/position/"], a[href*="/detail/"]');
     const href = [
       title ? title.getAttribute('href') : '',
@@ -246,7 +279,7 @@ JS_EXTRACT_LIST = """
       title: title ? title.textContent.trim() : '',
       salary: salary ? salary.textContent.trim() : '',
       company: company ? company.textContent.trim() : '',
-      city,
+      city, experience, education,
       url: href
     };
   });
@@ -278,7 +311,21 @@ JS_EXTRACT_DETAIL = """
   const title = first(['.job-detail-summary__title-text', '.summary-planes__title', 'h1.jobinfo__name', '.job-name', '.job-title', 'h1']);
   const salary = first(['.job-detail-summary__salary', '.summary-planes__salary', 'p.jobinfo__salary', '.job-salary', '.salary']);
   const company = first(['.job-card--active .job-card__company-name', '.job-detail-summary__company-name', '.company-info__name', 'div.companyinfo__name', '.company-name', '.company']);
-  const cityNode = first(['.job-detail-summary__tag', '.address-info__content', '.summary-planes__info', '.jobinfo__city', '.job-city', '.city']);
+  // 摘要区可能是多个并列标签（城市 / 经验 / 学历 / 招聘人数），也可能合并成
+  // 一个字符串（例如 "深圳 南山区 5-10年 本科"）。统一拆成词元后按语义分类，
+  // 避免只读第一个节点导致经验、学历永远为空。
+  const summaryTexts = Array.from(document.querySelectorAll(
+    '.job-detail-summary__tag, .job-detail-summary__info, .summary-planes__info, .address-info__content, .jobinfo__city, .job-city, .city'
+  )).map((node) => node.textContent.trim()).filter(Boolean);
+  const summaryTokens = summaryTexts
+    .flatMap((text) => text.split(/[\\s·|/]+/))
+    .map((token) => token.trim())
+    .filter(Boolean);
+  const isExperience = (token) => /(\\d+\\s*[-~至]\\s*\\d+\\s*年|\\d+\\s*年以[上下内]|\\d+\\s*年以上|经验不限|无经验|应届|在校)/.test(token);
+  const isEducation = (token) => /^(初中及以下|初中|中专|中技|高中|大专|本科|硕士|博士|MBA|EMBA|博士后)$/i.test(token);
+  const isHeadcount = (token) => /^(招\\s*\\d+\\s*人|\\d+\\s*人)$/.test(token);
+  const experienceText = summaryTokens.find(isExperience) || '';
+  const educationText = summaryTokens.find(isEducation) || '';
   const detailLink = first(['a.job-company-info__view-all', 'a[href*="/jobdetail/"]']);
   const jdText = jd ? jd.textContent.trim() : '';
   const loginPage = /(?:^|\\/)(?:passport|login)(?:\\/|$)/i.test(window.location.pathname);
@@ -288,8 +335,10 @@ JS_EXTRACT_DETAIL = """
   const loginRequired = loginPage || loginDialog || (
     loginTextPattern.test(pageText) && !title && !company && !jdText
   );
-  const cityText = cityNode ? cityNode.textContent.trim() : '';
-  const city = expectedCity && cityText.includes(expectedCity) ? expectedCity : cityText;
+  const cityText = summaryTokens
+    .filter((token) => !isExperience(token) && !isEducation(token) && !isHeadcount(token))
+    .join('·');
+  const city = cityText;
   return JSON.stringify({
     // Normal logged-in pages can contain incidental login copy in headers,
     // footers or ads. A readable JD always wins; otherwise require structural
@@ -297,6 +346,7 @@ JS_EXTRACT_DETAIL = """
     status: blockedMatch ? 'blocked' : jdText ? 'ready' : loginRequired ? 'login_required' : 'selector_changed',
     title: title ? title.textContent.trim() : '', salary: salary ? salary.textContent.trim() : '',
     company: company ? company.textContent.trim() : '', city,
+    experience: experienceText, education: educationText,
     jd: jdText, url: detailLink ? detailLink.href : window.location.href
   });
 })()
@@ -346,12 +396,67 @@ def _build_page_script(page: int) -> str:
     return JS_NAVIGATE_PAGE.replace("__PAGE__", str(int(page)))
 
 
+def _build_navigate_script(url: str) -> str:
+    return JS_NAVIGATE_TO.replace("__URL__", _js_literal(url))
+
+
+def _page_url(base_url: str, page: int) -> str:
+    """把已带关键词路由的搜索 URL 改写成第 N 页。
+
+    智联的关键词只存在于搜索路由（``/kw...``）中，整页跳到不带关键词的
+    ``/sou/jl801/p2`` 会被回落成"猜你喜欢"推荐流。因此翻页必须以当前
+    **带关键词**的 URL 为基准，而不是城市落地页 URL。
+    """
+    parts = urlparse(str(base_url or ""))
+    if not parts.scheme or not parts.netloc:
+        return ""
+    path = re.sub(r"/p\d+/?$", "", parts.path.rstrip("/"))
+    return urlunparse(parts._replace(path=f"{path}/p{int(page)}"))
+
+
+def _has_keyword_route(url: str, keyword: str) -> bool:
+    """URL 是否仍然带着搜索关键词（/kw... 路由或 ?kw= 参数）。"""
+    if not url:
+        return False
+    if re.search(r"/kw[^/]+(?:/|$)", url, re.IGNORECASE):
+        return True
+    return (parse_qs(urlparse(url).query).get("kw") or [""])[0] == str(keyword or "")
+
+
 def _build_list_script(city: str) -> str:
     return JS_EXTRACT_LIST.replace('"__EXPECTED_CITY__"', _js_literal(city))
 
 
 def _build_detail_script(city: str) -> str:
     return JS_EXTRACT_DETAIL.replace('"__EXPECTED_CITY__"', _js_literal(city))
+
+
+def _normalize_scope_text(value: Any) -> str:
+    """归一化用于相关性比较的文本：去空白、转小写。"""
+    return re.sub(r"\s+", "", str(value or "")).lower()
+
+
+def _keyword_terms(keyword: str) -> tuple[str, ...]:
+    """把搜索关键词拆成用于相关性校验的词元。
+
+    ASCII 片段按词取（QT -> qt），中文片段取二元组（工程师 -> 工程/程师），
+    这样“AI运营”能命中 JD 里的“AI 产品运营”，又不会被空格差异误杀。
+    """
+    raw = str(keyword or "").strip().lower()
+    if not raw:
+        return ()
+    terms: set[str] = set()
+    for chunk in re.split(r"[\s/、,，+|]+", raw):
+        if not chunk:
+            continue
+        for ascii_run in re.findall(r"[a-z0-9+#.]+", chunk):
+            if len(ascii_run) >= 2:
+                terms.add(ascii_run)
+        cjk = re.sub(r"[a-z0-9+#.]+", "", chunk)
+        if len(cjk) == 1:
+            terms.add(cjk)
+        terms.update(cjk[index:index + 2] for index in range(len(cjk) - 1))
+    return tuple(sorted(terms))
 
 
 def _build_click_card_script(card_index: int) -> str:
@@ -445,6 +550,8 @@ def _reason_code_for(analysis: dict) -> str:
     """把风控分析结果映射到官方的 reason_code。"""
     if analysis.get("signal") == "parse_error":
         return "selector_changed"
+    if analysis.get("level") == 3 or analysis.get("signal") == "hard_risk":
+        return "blocked"
     return "rate_limit"
 
 
@@ -838,6 +945,28 @@ class ZhilianCollector:
         score, reason = salary_filter_result(candidate.salary, profile)
         return None if score > 0 else reason
 
+    def _scope_mismatch(self, candidate: JobCandidate, city: str, keyword: str) -> str:
+        """作用域校验：候选必须属于本次请求的城市与关键词。
+
+        智联搜索结果页在翻页上下文失效时会回落到“为你推荐”信息流（详情页
+        srccode=401903），返回全国、跨行业的岗位。这里在候选进入详情页/入库
+        之前做硬校验，避免这类候选污染数据库。
+
+        城市是强约束（平台搜索本身就按城市过滤）；关键词是弱约束，只在 JD
+        已抓取时用“标题 + JD”整体判断，避免误杀标题不含关键词但 JD 命中的
+        正常岗位（例如搜 QT 命中“C++开发工程师”）。
+        """
+        expected_city = str(city or "").strip()
+        actual_city = str(candidate.city or "").strip()
+        if expected_city and expected_city not in actual_city:
+            return f"智联 作用域校验：城市不符（期望 {expected_city}，实际 {actual_city or '未知'}）"
+        terms = _keyword_terms(keyword)
+        if terms and candidate.jd:
+            haystack = _normalize_scope_text(f"{candidate.title}{candidate.jd}")
+            if any(term not in haystack for term in terms):
+                return f"智联 作用域校验：与关键词「{keyword}」无关"
+        return ""
+
     def _resume_ttl_hours(self) -> int:
         """断点续采有效期（默认 24h），与 51job/liepin 同规则。"""
         search_cfg: dict[str, Any] = {}
@@ -980,6 +1109,87 @@ class ZhilianCollector:
         if last_state and str(last_state.get("input") or "") != keyword:
             raise CollectionError("search_not_applied", "智联搜索框关键词未生效，已停止采集以避免采到无关岗位")
         raise CollectionError("search_not_applied", "智联搜索结果未按目标关键词刷新，已停止采集以避免采到无关岗位")
+
+    # --------------------------------------------------------------- 翻页
+    def _page_signature(self, target_id: str) -> str:
+        state = self._search_state(target_id)
+        return str(state.get("signature") or "") if state else ""
+
+    def _keyword_url(self, target_id: str, keyword: str) -> str:
+        """读取提交搜索后的当前 URL（必须带关键词路由），用于拼第 N 页。"""
+        state = self._search_state(target_id)
+        url = str(state.get("url") or "") if state else ""
+        return url if _has_keyword_route(url, keyword) else ""
+
+    def _confirm_page_state(
+        self,
+        target_id: str,
+        keyword: str,
+        before_signature: str,
+        timeout: float = 8.0,
+    ) -> bool:
+        """确认翻页后搜索上下文还在、列表确实换了。
+
+        适配器不暴露搜索状态时（离线 fake）返回 True，保持既有兼容缝。
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self._search_state(target_id)
+            if not state:
+                return True
+            signature = str(state.get("signature") or "")
+            url = str(state.get("url") or "")
+            input_value = str(state.get("input") or "")
+            if signature and signature != before_signature and (
+                _has_keyword_route(url, keyword) or input_value == keyword
+            ):
+                return True
+            time.sleep(0.5)
+        return False
+
+    def _goto_next_page(
+        self,
+        target_id: str,
+        keyword: str,
+        keyword_url: str,
+        page: int,
+        before_signature: str,
+    ) -> str:
+        """翻到下一页：优先点平台原生"下一页"，失败再用带关键词的 URL 兜底。
+
+        返回 ``ok`` / ``next_button_missing`` / ``context_lost``。
+        """
+        if not self._search_state(target_id):
+            # 适配器不暴露搜索状态（离线 fake / 旧适配器）：无法校验上下文，
+            # 沿用旧的整页跳页方式，保持兼容缝。
+            self.browser.evaluate(target_id, _build_page_script(page))
+            return "ok"
+
+        clicked = self._parse_payload(self.browser.evaluate(target_id, JS_CLICK_NEXT_PAGE))
+        if clicked.get("ok") is True:
+            self.browser.wait_for_load(target_id, timeout=10)
+            if self._confirm_page_state(target_id, keyword, before_signature):
+                return "ok"
+
+        target_url = _page_url(keyword_url, page) if keyword_url else ""
+        if not target_url:
+            return "next_button_missing"
+        self.browser.evaluate(target_id, _build_navigate_script(target_url))
+        self.browser.wait_for_load(target_id, timeout=10)
+        return "ok" if self._confirm_page_state(target_id, keyword, before_signature) else "context_lost"
+
+    def _jump_to_page(self, target_id: str, keyword: str, keyword_url: str, page: int) -> bool:
+        """续采时直接跳到第 N 页（关键词已在 URL 里，不会丢上下文）。"""
+        if not self._search_state(target_id):
+            self.browser.evaluate(target_id, _build_page_script(page))
+            return True
+        target_url = _page_url(keyword_url, page) if keyword_url else ""
+        if not target_url:
+            return page == 1
+        before_signature = self._page_signature(target_id)
+        self.browser.evaluate(target_id, _build_navigate_script(target_url))
+        self.browser.wait_for_load(target_id, timeout=10)
+        return self._confirm_page_state(target_id, keyword, before_signature)
 
     @staticmethod
     def build_search_url(request: PlatformCollectionRequest, city: str, keyword: str, page: int) -> str:
@@ -1212,7 +1422,7 @@ class ZhilianCollector:
 
             if not analysis["ok"]:
                 signal = analysis.get("signal", "")
-                if signal in ("non_json", "fetch_error", "http_error", "empty_result"):
+                if signal in ("non_json", "fetch_error", "http_error", "empty_result", "empty_items"):
                     self._log(hooks, f"智联 {kw} API 不可用（{signal}），降级到 DOM",
                               phase="loading_list", keyword=kw, city=city, page=page)
                     return True
@@ -1221,6 +1431,13 @@ class ZhilianCollector:
                     f"智联 API 异常（L{analysis['level']} {signal}）：{analysis['note']}",
                 )
 
+            if analysis.get("signal") == "no_results" and page == start_page:
+                # 未登录态的 fe-api 会返回 code=200 + numTotal=0 的空结果。
+                # 若当成"已到末页"，整词会被标记完成却一条都没采到。
+                self._log(hooks, f"智联 {kw} API 返回空结果（可能未登录），降级到 DOM",
+                          phase="loading_list", keyword=kw, city=city, page=page)
+                return True
+
             jobs_list = analysis["jobs"]
             self._log(hooks, f"智联 {kw} 第 {page} 页：{len(jobs_list)} 条（共 {analysis.get('total', 0)}）",
                       phase="saving", keyword=kw, city=city, page=page)
@@ -1228,6 +1445,10 @@ class ZhilianCollector:
             for item in jobs_list:
                 cand = self._item_to_candidate(item, city, city_id, kw)
                 if cand is None:
+                    continue
+                scope_reason = self._scope_mismatch(cand, city, kw)
+                if scope_reason:
+                    hooks.on_event(message=scope_reason, increment_filtered=True, filtered_candidate=cand)
                     continue
                 salary_reason = self._salary_block_reason(cand)
                 if salary_reason:
@@ -1272,24 +1493,27 @@ class ZhilianCollector:
         if any(not str(request.city_codes.get(city) or "").strip() for city in request.cities):
             return PlatformCollectionResult(self.platform, "failed", "no_valid_city", "智联城市编码未配置")
 
+        in_session = bool(self.config.get("_collection_session_id"))
         throttle_cfg = self.config.get("throttle", {}) if isinstance(self.config.get("throttle"), dict) else {}
         send_windows = throttle_cfg.get("send_windows", ["09:00-16:00"])
-        if not SendWindowChecker(send_windows).is_active():
+        if not in_session and not SendWindowChecker(send_windows).is_active():
             return PlatformCollectionResult(self.platform, "completed", "outside_window",
                                             f"当前不在采集时间窗口内（{send_windows}）")
-        if should_take_day_off(float(throttle_cfg.get("day_off_probability", 0.05))):
+        if not in_session and should_take_day_off(float(throttle_cfg.get("day_off_probability", 0.05))):
             return PlatformCollectionResult(self.platform, "completed", "day_off",
                                             "今日随机休息，跳过智联采集")
 
         # 词级断点续采：跳过最近 N 小时内已完成的 (city, keyword) 组合。
+        # 持续会话要按轮重新搜索新岗位，不能被单次采集的 TTL 整词跳过挡住。
         collected_combos: set[tuple[str, str]] = set()
         if self.safety_conn is not None:
             all_keywords = set(request.keywords)
             prune_collected_combos(self.safety_conn, "zhilian", all_keywords)
             prune_page_progress(self.safety_conn, "zhilian", all_keywords)
-            collected_combos = get_collected_combos(
-                self.safety_conn, "zhilian", within_hours=self._resume_ttl_hours()
-            )
+            if not in_session:
+                collected_combos = get_collected_combos(
+                    self.safety_conn, "zhilian", within_hours=self._resume_ttl_hours()
+                )
 
         # API-fetch 优先：尝试 API 模式，不可用时降级到 DOM 模式
         if self._api_fetch_enabled():
@@ -1300,6 +1524,7 @@ class ZhilianCollector:
 
         detail_requests = 0
         for city in request.cities:
+            city_code = str(request.city_codes.get(city) or "").strip()
             for keyword in request.keywords:
                 if (city, keyword) in collected_combos:
                     hooks.on_event(phase="completed_keyword", keyword=keyword, city=city,
@@ -1327,6 +1552,8 @@ class ZhilianCollector:
                         return PlatformCollectionResult(self.platform, "failed", "browser_disconnected", "无法打开智联搜索页")
                     if self.browser.navigate_action is not None and not self.browser.navigate_action(target_id, search_url):
                         return PlatformCollectionResult(self.platform, "failed", "browser_disconnected", "智联搜索页导航失败")
+                    keyword_url = ""
+                    pagination_failed = False
                     for page in range(start_page, request.max_pages + 1):
                         if hooks.stop_event is not None and hooks.stop_event.is_set():
                             return PlatformCollectionResult(self.platform, "stopped", "user_stopped", "用户已停止")
@@ -1335,10 +1562,32 @@ class ZhilianCollector:
                             self.browser.wait_for_load(target_id, timeout=10)
                             if page == start_page:
                                 self._submit_keyword(target_id, keyword)
-                                if start_page > 1:
-                                    self.browser.evaluate(target_id, _build_page_script(page))
+                                keyword_url = self._keyword_url(target_id, keyword)
+                                if start_page > 1 and not self._jump_to_page(
+                                    target_id, keyword, keyword_url, start_page
+                                ):
+                                    hooks.on_event(
+                                        phase="loading_list", keyword=keyword, city=city, page=page,
+                                        message=f"智联 {keyword} 续采跳页失败（第 {start_page} 页上下文丢失），本词已跳过",
+                                    )
+                                    pagination_failed = True
+                                    break
                             else:
-                                self.browser.evaluate(target_id, _build_page_script(page))
+                                before_signature = self._page_signature(target_id)
+                                status = self._goto_next_page(
+                                    target_id, keyword, keyword_url, page, before_signature
+                                )
+                                if status != "ok":
+                                    # 宁可少采一页，也不要把推荐流当搜索结果入库
+                                    hooks.on_event(
+                                        phase="loading_list", keyword=keyword, city=city, page=page,
+                                        message=(
+                                            f"智联 {keyword} 第 {page} 页翻页失败（{status}），"
+                                            "已停止本词以避免采到无关岗位"
+                                        ),
+                                    )
+                                    pagination_failed = True
+                                    break
                             self.browser.wait_for_load(target_id, timeout=10)
                         except CollectionError as exc:
                             return PlatformCollectionResult(self.platform, "blocked", exc.code, exc.message)
@@ -1419,7 +1668,7 @@ class ZhilianCollector:
                                         return PlatformCollectionResult(self.platform, "blocked", "login_required", "智联页面要求重新登录，已停止智联当前任务；后续平台将继续")
                                     if detail.get("status") == "selector_changed":
                                         return PlatformCollectionResult(self.platform, "blocked", "selector_changed", "智联侧栏详情结构变化，已安全停止")
-                                    base = self._candidate_from_list(detail, city, keyword)
+                                    base = self._candidate_from_list(detail, city, keyword, city_code)
                                     if base is None:
                                         raise CollectionError("parse_failed", "智联侧栏详情缺少岗位身份、职位或链接")
                                     if not hooks.on_list_candidate(base):
@@ -1430,11 +1679,19 @@ class ZhilianCollector:
                                 except (CollectionError, json.JSONDecodeError, TypeError, ValueError) as exc:
                                     hooks.on_parse_failed(str(exc) or "智联侧栏详情解析失败")
                                     continue
+                                scope_reason = self._scope_mismatch(final, city, keyword)
+                                if scope_reason:
+                                    hooks.on_event(message=scope_reason, increment_filtered=True, filtered_candidate=final)
+                                    continue
                                 if not hooks.on_candidate(final):
                                     return PlatformCollectionResult(self.platform, "completed", "callback_stopped", "采集回调已停止")
                                 continue
-                            candidate = self._candidate_from_list(raw_item, city, keyword)
+                            candidate = self._candidate_from_list(raw_item, city, keyword, city_code)
                             if candidate is None:
+                                continue
+                            scope_reason = self._scope_mismatch(candidate, city, keyword)
+                            if scope_reason:
+                                hooks.on_event(message=scope_reason, increment_filtered=True, filtered_candidate=candidate)
                                 continue
                             salary_reason = self._salary_block_reason(candidate)
                             if salary_reason:
@@ -1499,6 +1756,10 @@ class ZhilianCollector:
                             except (CollectionError, json.JSONDecodeError, TypeError) as exc:
                                 hooks.on_parse_failed(str(exc) or "智联详情解析失败")
                                 continue
+                            scope_reason = self._scope_mismatch(final, city, keyword)
+                            if scope_reason:
+                                hooks.on_event(message=scope_reason, increment_filtered=True, filtered_candidate=final)
+                                continue
                             if not hooks.on_candidate(final):
                                 return PlatformCollectionResult(self.platform, "completed", "callback_stopped", "采集回调已停止")
                         # 页级断点：每采完一页立即记录页码
@@ -1507,14 +1768,20 @@ class ZhilianCollector:
                 finally:
                     if target_id:
                         self.browser.close_tab(target_id)
-                # 词结束：标记词级断点 + 清页级断点
-                if self.safety_conn is not None:
+                # 词结束：标记词级断点 + 清页级断点。翻页失败时不标记完成，
+                # 让下次运行重试，而不是把"只采到第 1 页"当成整词已采完。
+                if pagination_failed:
+                    hooks.on_event(
+                        phase="completed_keyword", keyword=keyword, city=city,
+                        message=f"智联 {keyword} 因翻页失败未标记完成，下次运行将继续重试",
+                    )
+                elif self.safety_conn is not None:
                     mark_combo_collected(self.safety_conn, "zhilian", city, keyword)
                     delete_page_progress(self.safety_conn, "zhilian", city, keyword)
         return PlatformCollectionResult(self.platform, "completed", "search_exhausted", "智联搜索结果已采集完毕")
 
     @staticmethod
-    def _candidate_from_list(raw: Any, city: str, keyword: str) -> JobCandidate | None:
+    def _candidate_from_list(raw: Any, city: str, keyword: str, city_code: str = "") -> JobCandidate | None:
         if not isinstance(raw, dict):
             return None
         raw_url = str(raw.get("url") or "").strip()
@@ -1530,6 +1797,9 @@ class ZhilianCollector:
         return JobCandidate(
             platform="zhilian", source_job_id=source_id, title=title, company=company,
             salary=str(raw.get("salary") or "").strip(), city=str(raw.get("city") or city).strip(),
+            city_code=str(raw.get("city_code") or city_code or "").strip(),
+            experience=str(raw.get("experience") or "").strip(),
+            education=str(raw.get("education") or "").strip(),
             url=url, source_keyword=keyword,
         )
 
@@ -1541,7 +1811,9 @@ class ZhilianCollector:
             platform="zhilian", source_job_id=source_job_id,
             title=str(detail.get("title") or base.title).strip(), company=str(detail.get("company") or base.company).strip(),
             salary=str(detail.get("salary") or base.salary).strip(), city=str(detail.get("city") or base.city).strip(),
-            experience=str(detail.get("experience") or "").strip(), education=str(detail.get("education") or "").strip(),
+            city_code=base.city_code,
+            experience=str(detail.get("experience") or base.experience).strip(),
+            education=str(detail.get("education") or base.education).strip(),
             jd=str(detail.get("jd") or "").strip(), url=detail_url,
             source_keyword=base.source_keyword,
         )
